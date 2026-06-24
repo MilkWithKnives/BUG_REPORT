@@ -9,20 +9,29 @@
 #
 # WHAT IT DOES
 #   Scaffolds a from-scratch, minimal SvelteKit + adapter-node app (pinned
-#   versions) whose ONLY non-default code is a 3-line hooks.server.ts. It then
+#   versions) whose ONLY non-default code is a tiny hooks.server.ts. It then
 #   `npm run build` and `node build`. The production server deadlocks at startup
 #   (Node exit code 13, "unsettled top-level await") and NEVER listens — even
 #   though `vite dev`, the build, and svelte-check are all clean.
 #
+#   The hooks.server.ts also contains an instrumentation line:
+#       console.error('[PROBE] hooks.server.ts module body evaluated')
+#   at module scope. This lets you SEE the mechanism, not just the symptom:
+#     - deadlock cases ($env / redirect): [PROBE] NEVER prints -> the hooks
+#       module body never executes -> evaluation is blocked before it runs,
+#       consistent with get_hooks() (a dynamic import of the hooks module)
+#       waiting on the still-suspended `await server.init()` chunk.
+#     - control case (building): [PROBE] prints, THEN "Listening" -> boots fine.
+#
 # USAGE
-#   bash reproduce-adapter-node-tla-deadlock.sh            # default: $env trigger
+#   bash reproduce-adapter-node-tla-deadlock.sh             # default: $env trigger
 #   TRIGGER=redirect bash reproduce-adapter-node-tla-deadlock.sh
 #   TRIGGER=building bash reproduce-adapter-node-tla-deadlock.sh   # control: boots
 #
 #   TRIGGER values:
-#     env       (default) hooks.server.ts imports only `$env/dynamic/private`  -> DEADLOCK
-#     redirect            hooks.server.ts imports only `redirect`              -> DEADLOCK
-#     building            hooks.server.ts imports only `building`              -> boots (200)
+#     env       (default) hooks imports only `$env/dynamic/private`  -> DEADLOCK
+#     redirect            hooks imports only `redirect`              -> DEADLOCK
+#     building            hooks imports only `building`              -> boots (200)
 #
 # REQUIREMENTS: node >= 18, npm, network (to install the pinned deps).
 #
@@ -91,16 +100,17 @@ cat > src/routes/+page.svelte <<'SVELTE'
 <h1>repro</h1>
 SVELTE
 
-cat > .env <<'ENV'
-SOME_VAR=hello
-ENV
-
 # --- the ONLY non-default code: hooks.server.ts (one of three trigger variants) ---
+# Each variant logs '[PROBE] ...' at MODULE scope so you can observe whether the
+# hooks module body ever runs (see header). The body is one synchronous statement,
+# so it either runs fully or not at all.
 case "$TRIGGER" in
   env)
     cat > src/hooks.server.ts <<'TS'
 import { env } from '$env/dynamic/private';
 import type { Handle } from '@sveltejs/kit';
+
+console.error('[PROBE] hooks.server.ts module body evaluated (env trigger)');
 
 export const handle: Handle = async ({ event, resolve }) => {
   void env.SOME_VAR;
@@ -112,6 +122,8 @@ TS
     cat > src/hooks.server.ts <<'TS'
 import { redirect, type Handle } from '@sveltejs/kit';
 
+console.error('[PROBE] hooks.server.ts module body evaluated (redirect trigger)');
+
 export const handle: Handle = async ({ event, resolve }) => {
   if (event.url.pathname === '/__never') redirect(302, '/');
   return resolve(event);
@@ -122,6 +134,8 @@ TS
     cat > src/hooks.server.ts <<'TS'
 import { building } from '$app/environment';
 import type { Handle } from '@sveltejs/kit';
+
+console.error('[PROBE] hooks.server.ts module body evaluated (building control)');
 
 export const handle: Handle = async ({ event, resolve }) => {
   if (building) { /* no-op */ }
@@ -138,29 +152,45 @@ npm install --silent
 echo ">> building ..."
 npm run build
 
-echo ">> launching 'node build' (PORT=$PORT); it will be killed after 8s ..."
-echo "------------------------------------------------------------------------"
+echo ">> launching 'node build' (PORT=$PORT); killed after ~14s ..."
+echo "=========================== node build output ==========================="
+LOG="$(mktemp)"
 set +e
-SOME_VAR=hello PORT="$PORT" HOST=127.0.0.1 ORIGIN="http://127.0.0.1:$PORT" timeout 8 node build &
+SOME_VAR=hello PORT="$PORT" HOST=127.0.0.1 ORIGIN="http://127.0.0.1:$PORT" timeout 14 node build >"$LOG" 2>&1 &
 SRV=$!
-# give it time to (try to) start, then probe
-( sleep 5; curl -s -o /dev/null -w '__HTTP__=%{http_code}\n' "http://127.0.0.1:$PORT/" ) &
-PROBE=$!
-wait "$SRV" 2>/dev/null
-CODE="$(wait "$PROBE" 2>/dev/null; true)"
-echo "------------------------------------------------------------------------"
+# wait for it to (try to) listen, then probe
+HTTP=$(curl -s --retry-connrefused --retry 8 --retry-delay 1 --max-time 12 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/" 2>/dev/null); HTTP=${HTTP:-000}
+kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null
+cat "$LOG"
+echo "========================================================================="
 
-# Re-probe deterministically isn't possible after the server is killed; instead
-# infer from whether the 'unsettled top-level await' warning appeared. The probe
-# line '__HTTP__=000' (printed above) means the server never listened.
+PROBE=$(grep -c '\[PROBE\]'                "$LOG" 2>/dev/null || true);  PROBE=${PROBE:-0}
+LISTEN=$(grep -c 'Listening on'            "$LOG" 2>/dev/null || true);  LISTEN=${LISTEN:-0}
+UNSET=$(grep -c 'unsettled top-level await' "$LOG" 2>/dev/null || true); UNSET=${UNSET:-0}
+rm -f "$LOG"
+
 echo
+echo ">> OBSERVED:  HTTP=$HTTP   [PROBE] lines=$PROBE   Listening=$LISTEN   unsettled-await=$UNSET"
 echo ">> VERDICT:"
-echo "   - If you saw 'Detected unsettled top-level await ... await server.init({'"
-echo "     above and the probe printed '__HTTP__=000', the BUG REPRODUCED"
-echo "     (server never listened; exit 13)."
-echo "   - With TRIGGER=building you should instead see 'Listening on ...' and"
-echo "     '__HTTP__=200' (the control case that boots normally)."
+if [ "$UNSET" -gt 0 ]; then
+  echo "   DEADLOCK REPRODUCED. Server never listened (HTTP=$HTTP, exit 13)."
+  if [ "$PROBE" -eq 0 ]; then
+    echo "   And [PROBE] never printed => the hooks.server.ts module body NEVER ran."
+    echo "   Evaluation is blocked BEFORE the hooks module executes — consistent with"
+    echo "   get_hooks() (dynamic import of the hooks module) waiting on the suspended"
+    echo "   'await server.init()' chunk, because the hooks graph statically imports it."
+  else
+    echo "   NOTE: [PROBE] printed despite the deadlock — the hooks module DID evaluate,"
+    echo "   which would mean the stuck point is NOT the hooks static import. Please report."
+  fi
+elif [ "$HTTP" = "200" ]; then
+  echo "   Booted normally (HTTP 200). [PROBE]=$PROBE, Listening=$LISTEN."
+  echo "   (Expected for TRIGGER=building; if you see this for env/redirect on your"
+  echo "    versions, the chunking did not co-locate \$env/redirect with server.init.)"
+else
+  echo "   Inconclusive (HTTP=$HTTP). Inspect the node build output above."
+fi
 echo
-echo ">> For contrast, 'npm run dev' in $DIR works fine for ALL triggers"
+echo ">> For contrast, 'npm run dev' in $DIR boots fine for ALL triggers"
 echo "   (vite dev has no top-level 'await server.init()', so the cycle never forms)."
 echo ">> repro dir kept at: $DIR"

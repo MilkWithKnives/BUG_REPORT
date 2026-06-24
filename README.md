@@ -171,6 +171,37 @@ build/server/chunks/10-ofCgF_Ow.js:1:
 So the two confirmed triggers (`$env/dynamic/private` and `redirect`) are literally exported from the
 chunk that is suspended on `await server.init()`.
 
+## Instrumented confirmation (evaluation order)
+
+To check the mechanism rather than just assert it, add a module-scope log to `hooks.server.ts`:
+
+```ts
+import { env } from '$env/dynamic/private';
+import type { Handle } from '@sveltejs/kit';
+console.error('[PROBE] hooks.server.ts module body evaluated');
+export const handle: Handle = async ({ event, resolve }) => { void env.SOME_VAR; return resolve(event); };
+```
+
+The hooks module body is a single synchronous statement, so it either runs fully or not at all.
+Observed on `node build`:
+
+| Trigger | `[PROBE]` printed? | `Listening`? | Result |
+| --- | --- | --- | --- |
+| `$env/dynamic/private` | **no** | no | unsettled-await, exit 13 |
+| `redirect` | **no** | no | unsettled-await, exit 13 |
+| `building` (control) | **yes** | yes | HTTP 200 |
+
+In the deadlock cases the hooks module body **never executes** — evaluation is blocked *before* the
+module runs. That is what the cycle predicts: `get_hooks()` (the dynamic import of the hooks module)
+can't complete because the hooks module's static graph includes the suspended `server.init` chunk, so
+the module never reaches the "evaluated" state and its body never runs. The `building` control, whose
+static graph does **not** reach that chunk, evaluates and boots normally. This experiment had a real
+chance to falsify the explanation (if `[PROBE]` had printed in the failing cases, the stuck point
+would *not* be the hooks static import) and it did not. The bundled `reproduce-*.sh` runs this
+instrumented version and prints the verdict. (The one inference not directly instrumented here is the
+exact ESM rule that a dynamic import of a graph containing an already-suspended async module waits for
+it — that is the standard spec behavior, but it is reasoned, not measured.)
+
 ## Why it doesn't break every SvelteKit app
 
 Whether `$env/dynamic/*` and `@sveltejs/kit` runtime helpers land in the **same** chunk as

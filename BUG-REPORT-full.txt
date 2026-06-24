@@ -5,7 +5,7 @@ adapter-node production server deadlocks at startup with
 static import graph reaches $env/dynamic/private (or `redirect` from @sveltejs/kit)
 ================================================================================
 
-Filed by ....... Ryan Champion (+ Claude Opus 4.8, investigation/workaround)
+Filed by ....... Ryan Champion
 Date ........... 2026-06-24
 Affected projects: SvelteKit apps deployed with @sveltejs/adapter-node
 Severity ....... High (production-only; app never starts; not caught by build,
@@ -179,6 +179,25 @@ chunk imports both), proving co-location:
 
 Conclusion: the two confirmed triggers (`$env/dynamic/private` and `redirect`) are
 literally exported from the chunk suspended on `await server.init()`.
+
+INSTRUMENTED CONFIRMATION (evaluation order):
+Add a module-scope log to hooks.server.ts:
+    console.error('[PROBE] hooks.server.ts module body evaluated')
+The body is one synchronous statement, so it runs fully or not at all. On `node build`:
+    trigger = $env/dynamic/private  -> [PROBE] NOT printed, no Listening, unsettled, exit 13
+    trigger = redirect              -> [PROBE] NOT printed, no Listening, unsettled, exit 13
+    trigger = building (control)    -> [PROBE] printed, then Listening, HTTP 200
+In the deadlock cases the hooks module body NEVER executes -- evaluation is blocked
+BEFORE the module runs, which is what the cycle predicts: get_hooks() (the dynamic
+import of the hooks module) cannot complete because the hooks module's static graph
+includes the suspended server.init chunk, so the module never reaches "evaluated" and
+its body never runs. The building control (whose graph does not reach that chunk)
+evaluates and boots. This had a real chance to falsify the explanation -- if [PROBE]
+had printed in the failing cases, the stuck point would NOT be the hooks static import
+-- and it did not. The included reproduce-*.sh runs this instrumented version and
+prints the verdict. (The one piece not directly instrumented is the exact ESM rule
+that a dynamic import of a graph containing an already-suspended async module waits for
+it; that is standard spec behavior, reasoned rather than measured.)
 
 
 --------------------------------------------------------------------------------
