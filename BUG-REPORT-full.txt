@@ -1,0 +1,339 @@
+================================================================================
+BUG REPORT
+adapter-node production server deadlocks at startup with
+"Detected unsettled top-level await" (Node exit code 13) when hooks.server.ts's
+static import graph reaches $env/dynamic/private (or `redirect` from @sveltejs/kit)
+================================================================================
+
+Filed by ....... Ryan Champion (+ Claude Opus 4.8, investigation/workaround)
+Date ........... 2026-06-24
+Affected projects: SvelteKit apps deployed with @sveltejs/adapter-node
+Severity ....... High (production-only; app never starts; not caught by build,
+                 type-check, or `vite dev`)
+Status ......... Worked around locally (see src/hooks.server.ts). No upstream fix.
+
+This .txt is the standalone, plain-text twin of
+BUG-adapter-node-server-init-tla-deadlock.md and is meant to contain everything a
+SvelteKit maintainer needs to confirm, fix, and document the issue. It is explicit
+about what is PROVEN vs. what is still OPEN (see section 9).
+
+
+--------------------------------------------------------------------------------
+1. WHO
+--------------------------------------------------------------------------------
+- Reporter: a SvelteKit + adapter-node user deploying a multi-tenant SaaS app to a
+  Node VPS (`node build`).
+- Who is affected: anyone using @sveltejs/adapter-node whose hooks.server.ts (or any
+  module in its STATIC import graph) imports `$env/dynamic/private` and/or `redirect`
+  (or other runtime value exports) from `@sveltejs/kit` -- IF the bundler happens to
+  co-locate those exports in the same output chunk as `server.init` (see section 6,
+  "why it's intermittent").
+- Who can fix it: SvelteKit core / adapter-node maintainers (the top-level
+  `await server.init()` entry + `get_hooks()` dynamic import + chunking interaction).
+
+
+--------------------------------------------------------------------------------
+2. WHAT (the symptom)
+--------------------------------------------------------------------------------
+Running the built server:
+
+    node build
+
+prints the following and then exits, WITHOUT ever listening on a port:
+
+    Warning: Detected unsettled top-level await at
+      file:///<app>/build/server/chunks/<hash>.js:13056
+    await server.init({
+    ^
+
+Process exit code: 13.
+
+Node exit code 13 == "unsettled top-level await": the module graph still has a
+pending top-level `await` when the event loop has drained, so Node aborts instead of
+hanging forever. Because the HTTP server is created AFTER `await server.init()`
+resolves, and that await never resolves, the socket is never bound; clients get
+ECONNREFUSED.
+
+What still works (this is the trap):
+- `pnpm build` / `vite build` ........ succeeds, no errors
+- `svelte-check` / `pnpm check` ...... 0 errors, 0 warnings
+- `pnpm dev` / `vite dev` ............ runs perfectly, all routes 200/302
+Only the PRODUCTION bundle launched via `node build` deadlocks.
+
+
+--------------------------------------------------------------------------------
+3. WHEN
+--------------------------------------------------------------------------------
+- WHEN in the lifecycle: at process startup of the adapter-node production server,
+  during SvelteKit's `server.init()`, before the first request and before listen().
+- WHEN it was noticed: on the very first real `node build` of the app. Every prior
+  development and CI step (dev server, build, type-check, unit/integration scripts
+  run via `vite`/`tsx`) passed, because none of them execute adapter-node's
+  top-level `await server.init()` entry. This is why it stayed hidden for a long
+  time and only surfaced at deploy.
+- WHEN it can regress silently: any change that shifts Rollup/Vite chunking can move
+  `$env`/`redirect` into (or out of) the `server.init` chunk, so an app that boots
+  today can start deadlocking after an unrelated refactor/dependency bump.
+
+
+--------------------------------------------------------------------------------
+4. WHERE
+--------------------------------------------------------------------------------
+- WHERE in code (user side): src/hooks.server.ts (or any module reachable from it via
+  STATIC imports) importing `$env/dynamic/private` or `redirect` from `@sveltejs/kit`.
+- WHERE in the framework: the boundary between
+    * adapter-node's server entry, which does a TOP-LEVEL `await server.init(...)`, and
+    * @sveltejs/kit's `Server.init()`, which does `await get_hooks()` -- a DYNAMIC
+      import() of the compiled hooks module.
+- WHERE in the build output: the offending top-level await is the `await server.init({`
+  in the main server chunk; the `$env/dynamic/private` proxy (`private_env`) and
+  `redirect` are bundled INTO that same chunk (see section 7, Evidence).
+
+
+--------------------------------------------------------------------------------
+5. ENVIRONMENT (exact versions)
+--------------------------------------------------------------------------------
+@sveltejs/kit ............ 2.65.2
+@sveltejs/adapter-node ... 5.5.5
+vite ..................... 8.0.16
+svelte ................... 5.56.3
+node ..................... v22.22.2 (also reproduced on v22.22.3)
+package manager .......... pnpm 11.x
+OS ....................... Linux (x86_64)
+adapter config ........... default: adapter() -> out "build", launched via `node build`
+
+
+--------------------------------------------------------------------------------
+6. WHY (root-cause analysis)
+--------------------------------------------------------------------------------
+adapter-node's server bundle evaluates a TOP-LEVEL `await server.init()` in its main
+chunk. Inside kit, `Server.init` does (paraphrased from the emitted bundle):
+
+    async init({ env, read }) {
+      set_private_env(...); set_public_env(...);
+      await (init_promise ??= (async () => {
+        const module = await get_hooks();          // dynamic import() of hooks module
+        this.#options.hooks = { handle: module.handle ?? default, ... };
+        if (module.init) await module.init();
+      })());
+    }
+
+`get_hooks()` is a DYNAMIC `import()` of the compiled hooks module.
+
+Per ESM semantics, a dynamic `import(X)` resolves only after X's ENTIRE STATIC
+dependency graph has finished evaluating.
+
+The bundler placed two runtime modules -- the `$env/dynamic/private` proxy
+(`private_env`) and `@sveltejs/kit`'s `redirect` -- INTO THE SAME CHUNK that holds
+`await server.init()`. So when the hooks chunk statically imports either of them, the
+hooks module's static graph includes the chunk that is RIGHT NOW suspended on
+`await server.init()`.
+
+That forms a cycle that can never settle:
+
+    main chunk:  (top level)  await server.init()
+                                   |
+                                   v
+                 server.init -> await get_hooks()          [dynamic import of hooks]
+                                   |
+                                   v
+                 hooks chunk -> (static) import { private_env } from main chunk
+                                   |                       [and/or `redirect`]
+                                   v
+                 main chunk is still mid-evaluation (blocked on server.init)
+                                   |
+                                   +-----> waits on itself -> DEADLOCK
+
+Node detects a pending top-level await with an idle event loop and exits 13.
+
+WHY dev is fine but prod is not:
+`vite dev` does not run adapter-node's top-level `await server.init()` server entry,
+so the cycle never forms in development. The cycle is specific to the adapter-node
+PRODUCTION bundle.
+
+Note: Prisma 7 (WASM client engine + driver adapter) and Better Auth are present in
+the original app and were initially suspected, but they are RED HERRINGS. They matter
+only because they transitively `import { env } from '$env/dynamic/private'`. The
+deadlock reproduces with `$env/dynamic/private` alone and no database/auth code.
+
+
+--------------------------------------------------------------------------------
+7. EVIDENCE (from the built bundle)
+--------------------------------------------------------------------------------
+The server-init chunk (one build named it CEnvyx7R-bMQ2Swig.js) holds BOTH the init
+definition and the top-level call:
+
+    CEnvyx7R-bMQ2Swig.js:11985:  async init({ env, read }) {
+    CEnvyx7R-bMQ2Swig.js:13056:  await server.init({
+
+The compiled hooks chunk imports `private_env` DIRECTLY from that same chunk:
+
+    build/server/chunks/hooks.server-F6dg0TbE.js:1:
+      import { a as private_env } from './CEnvyx7R-bMQ2Swig.js';
+
+And both `redirect` and the `$env` proxy are exported by that init chunk (here a route
+chunk imports both), proving co-location:
+
+    build/server/chunks/10-ofCgF_Ow.js:1:
+      import { H as redirect, a as private_env } from './CEnvyx7R-bMQ2Swig.js';
+
+Conclusion: the two confirmed triggers (`$env/dynamic/private` and `redirect`) are
+literally exported from the chunk suspended on `await server.init()`.
+
+
+--------------------------------------------------------------------------------
+8. HOW TO REPRODUCE
+--------------------------------------------------------------------------------
+FASTEST: run the included one-command script (scaffolds a fresh minimal app,
+installs pinned deps, builds, and runs `node build`):
+
+    bash reproduce-adapter-node-tla-deadlock.sh              # $env trigger -> deadlock
+    TRIGGER=redirect bash reproduce-adapter-node-tla-deadlock.sh   # -> deadlock
+    TRIGGER=building bash reproduce-adapter-node-tla-deadlock.sh   # control -> boots, 200
+
+MANUAL minimal trigger (this is the entire app minus default scaffolding;
+confirmed to reproduce from scratch -- see section 9):
+
+Step 1. Have a SvelteKit app using @sveltejs/adapter-node (default config).
+
+Step 2. Replace src/hooks.server.ts with ONLY an import of $env/dynamic/private:
+
+    // src/hooks.server.ts
+    import { env } from '$env/dynamic/private';
+    import type { Handle } from '@sveltejs/kit';
+
+    export const handle: Handle = async ({ event, resolve }) => {
+        void env.SOME_VAR;
+        return resolve(event);
+    };
+
+Step 3. Build and run:
+
+    pnpm build
+    node build
+
+Expected: server listens on :3000.
+Actual:  prints "Detected unsettled top-level await ... await server.init({",
+         exits 13, never listens.
+
+ALTERNATE minimal trigger (import `redirect` instead of `$env`):
+
+    // src/hooks.server.ts
+    import { redirect, type Handle } from '@sveltejs/kit';
+
+    export const handle: Handle = async ({ event, resolve }) => {
+        if (event.url.pathname === '/__never') redirect(302, '/');
+        return resolve(event);
+    };
+
+    pnpm build && node build      # -> same deadlock, exit 13
+
+NEGATIVE control (does NOT deadlock):
+
+    // src/hooks.server.ts
+    import { building } from '$app/environment';
+    import type { Handle } from '@sveltejs/kit';
+
+    export const handle: Handle = async ({ event, resolve }) => {
+        if (building) { /* no-op */ }
+        return resolve(event);
+    };
+
+    pnpm build && node build      # -> boots fine, /login returns 200
+
+BISECTION TABLE (each row = the ONLY import in hooks.server.ts):
+
+    hooks.server.ts static imports                      | node build
+    ----------------------------------------------------|---------------------------
+    (nothing; passthrough ({event,resolve})=>resolve()) | OK   - listening, 200
+    building from $app/environment                      | OK   - listening, 200
+    env from $env/dynamic/private                        | FAIL - unsettled TLA, exit 13
+    redirect from @sveltejs/kit                          | FAIL - unsettled TLA, exit 13
+    auth (-> $lib/server/db -> $env/dynamic/private)     | FAIL - unsettled TLA, exit 13
+
+HOW TO CONFIRM IT'S THE CHUNK CO-LOCATION (optional, on the failing build):
+
+    # find the chunk that holds the top-level await:
+    grep -rl 'await server.init' build/server/chunks/*.js
+
+    # confirm the hooks chunk statically imports from THAT chunk:
+    grep -rn "private_env\|as redirect" build/server/chunks/ | grep "<that-chunk>"
+
+
+--------------------------------------------------------------------------------
+9. REPRODUCTION SCOPE / OPEN QUESTIONS
+--------------------------------------------------------------------------------
+- CONFIRMED TO REPRODUCE FROM SCRATCH. A minimal @sveltejs/adapter-node app -- pinned to
+  the versions in section 5, whose ONLY non-default code is the 3-line hooks.server.ts
+  from section 8 (plus one trivial +page.svelte and default app.html/configs) -- deadlocks
+  on `node build`. NO Prisma, NO Better Auth, NO large module graph required. A one-command
+  reproduction script is included: reproduce-adapter-node-tla-deadlock.sh
+  (default TRIGGER=env -> deadlock; TRIGGER=redirect -> deadlock; TRIGGER=building -> boots,
+  HTTP 200). So the bug is NOT specific to the original app; it is a vanilla adapter-node +
+  $env/dynamic/private (or redirect) interaction. The original app's Prisma/Better Auth were
+  red herrings.
+- STILL OPEN: no version bisection of @sveltejs/kit / vite / @sveltejs/adapter-node has been
+  done to find when (or whether) the chunking behavior that co-locates $env/redirect with
+  server.init was introduced.
+- STILL OPEN: the precise Rollup/Vite heuristic that co-locates these runtime modules with
+  `server.init` is not characterized here.
+
+
+--------------------------------------------------------------------------------
+10. WORKAROUND (applied in this repo)
+--------------------------------------------------------------------------------
+Keep `$env/dynamic/private` and `@sveltejs/kit` VALUE imports OUT of the hooks module's
+STATIC import graph:
+
+  (a) Import server modules that touch $env LAZILY, inside handle:
+        const { auth } = await import('$lib/server/auth');
+      The dynamic import is cached, so it costs nothing after the first request -- and by
+      then server.init() has already settled, so no cycle exists.
+
+  (b) Do NOT import `redirect`. Return a redirect Response directly:
+        return new Response(null, { status: 302, headers: { location: '/login' } });
+
+  (c) `building` from `$app/environment` is safe to import statically (verified).
+
+Keeping `$env/dynamic/private` (instead of switching to process.env) is deliberate:
+per the SvelteKit docs, in dev `$env/dynamic` reads from `.env`, but `process.env` does
+NOT -- so process.env would break `vite dev` and the build's prerender/analyse step.
+The lazy-import approach keeps `$env` working in dev, build, and prod.
+
+See src/hooks.server.ts in this repo for the fully commented implementation, verified:
+  - node build (prod bundle): listening; /login 200; / 200; /dashboard (unauth) 302->/login
+  - pnpm dev: identical results
+  - pnpm check: 0 errors / 0 warnings
+
+
+--------------------------------------------------------------------------------
+11. SUGGESTED FIXES (for maintainers)
+--------------------------------------------------------------------------------
+Any ONE of these breaks the cycle structurally:
+
+  1. Do not co-locate `server.init`'s top-level await with re-exportable runtime modules
+     ($env/dynamic/*, @sveltejs/kit runtime helpers like `redirect`). Force the
+     server.init entry into a chunk that nothing else imports.
+  2. Make get_hooks()/server.init resilient to a hooks graph that statically references
+     the init chunk -- i.e., don't gate init completion on the FULL static graph of the
+     dynamically-imported hooks module.
+  3. Reconsider the top-level `await server.init()` pattern in the adapter-node entry; an
+     async bootstrap that is not itself a node in the importable module graph cannot
+     deadlock against get_hooks().
+  4. At minimum: emit a BUILD-TIME warning when a hooks module statically imports
+     something that resolves into the server.init chunk (turn a silent prod-only deadlock
+     into an actionable build message).
+
+
+--------------------------------------------------------------------------------
+12. ONE-LINE TL;DR
+--------------------------------------------------------------------------------
+adapter-node's top-level `await server.init()` calls `get_hooks()` (a dynamic import);
+if the hooks module's static graph imports anything bundled into the server.init chunk
+(notably `$env/dynamic/private` or `redirect`), the dynamic import waits on the chunk
+that is waiting on it -> top-level-await deadlock -> `node build` exits 13 and never
+listens. Prod-only; invisible to dev/build/type-check.
+
+================================================================================
+End of report. Twin document: BUG-adapter-node-server-init-tla-deadlock.md
+================================================================================
